@@ -8,23 +8,32 @@ description: Search the web for current information using DuckDuckGo, with Bing 
 
 Use this skill when a question requires current information from the web.
 
+
 ## 1. Search interface
 
-Call the available `run_js` tool with a JSON string:
+Call the available `run_js` tool with the following parameters:
+
+- `scriptName`: `"index.html"`
+- `data`: JSON string containing the search parameters.
+
+Example:
 
 ```json
 {
-  "query": "Proxmox VE 9.0 reference documentation",
-  "lang": "en"
+  "scriptName": "index.html",
+  "data": "{\"query\":\"Proxmox VE 9.0 reference documentation\",\"lang\":\"en\"}"
 }
 ```
 
+The `data` field must contain:
 - `query`: the user's search query.
 - `lang`: response language and preferred Wikipedia language. Defaults to `en`.
 
 The tool returns a JSON object containing `result` or `error`.
 
+Do not omit `scriptName`.
 Do not invent search results or claim that a search succeeded if the tool returned an error.
+
 
 ## 2. Search architecture
 
