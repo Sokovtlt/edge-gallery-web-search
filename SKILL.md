@@ -1,8 +1,8 @@
-
 ---
 name: edge-gallery-web-search
-description: Search the web for current information using DuckDuckGo, with Bing fallback and Jina Reader page extraction. Use when answering questions that require up-to-date web information, documentation, or external sources.
+description: Search the web for current information using DuckDuckGo, Bing fallback, and Jina Reader page extraction. Use when answering questions requiring up-to-date web information, documentation, or external sources.
 ---
+
 
 # Web Search
 
