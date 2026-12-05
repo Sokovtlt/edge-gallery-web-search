@@ -3,12 +3,9 @@ name: edge-gallery-web-search
 description: Search the web for current information using DuckDuckGo, Bing fallback, and Jina Reader page extraction. Use when answering questions requiring up-to-date web information, documentation, or external sources.
 ---
 
-
 # Web Search
 
 Use this skill when a question requires current information from the web.
-
-
 
 ## 1. Search interface
 
@@ -21,7 +18,7 @@ For every request requiring current web information:
 ```json
 {
   "query": "the user's search query",
-  "lang": "ru"
+  "lang": "en"
 }
 ```
 
