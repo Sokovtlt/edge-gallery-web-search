@@ -1,7 +1,6 @@
-
 ---
 name: edge-gallery-web-search
-description: Search the web for current information using DuckDuckGo, with Bing fallback and Jina Reader page extraction. Use when answering questions that require up-to-date web information, documentation, or external sources.
+description: Search the web using DuckDuckGo and Bing.
 ---
 
 # Web Search
@@ -10,21 +9,30 @@ Use this skill when a question requires current information from the web.
 
 ## 1. Search interface
 
-Call the available `run_js` tool with a JSON string:
+For every request requiring current web information:
+
+1. Call `run_js` exactly once.
+2. Use `index.html` as the script name.
+3. Pass the following JSON string as data:
 
 ```json
 {
-  "query": "Proxmox VE 9.0 reference documentation",
+  "query": "the user's search query",
   "lang": "en"
 }
 ```
 
-- `query`: the user's search query.
-- `lang`: response language and preferred Wikipedia language. Defaults to `en`.
+The `lang` field specifies the response language and preferred Wikipedia language. Default: `en`.
 
-The tool returns a JSON object containing `result` or `error`.
+The JavaScript tool returns a JSON object containing `result` or `error`.
 
-Do not invent search results or claim that a search succeeded if the tool returned an error.
+IMPORTANT:
+- Call the tool only once per user request.
+- Do not call it repeatedly.
+- If the tool returns an error, report the error instead of retrying.
+- If the tool returns a result, analyze it and answer the user.
+- Never invent search results.
+
 
 ## 2. Search architecture
 
