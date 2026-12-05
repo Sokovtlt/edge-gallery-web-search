@@ -23,13 +23,13 @@
  */
 
 const MAX_PAGES = 3;
-const MAX_PAGES_DEEP = 4;
-const MAX_CHARS_PER_PAGE = 2500;
-const MAX_WIKI_ARTICLES = 2;
-const FETCH_TIMEOUT_MS = 12000;
-const MIN_GOOD_PAGES = 2;
-const MIN_PAGE_CHARS = 400;
-const MAX_TOTAL_CHARS = 12000;
+const MAX_PAGES_DEEP = 1;
+const MAX_CHARS_PER_PAGE = 1400;
+const MAX_WIKI_ARTICLES = 1;
+const FETCH_TIMEOUT_MS = 10000;
+const MIN_GOOD_PAGES = 1;
+const MIN_PAGE_CHARS = 250;
+const MAX_TOTAL_CHARS = 5000;
 
 // Weather keywords across common languages — used to detect weather intent
 // and to strip the keyword to recover the city name.
@@ -256,6 +256,147 @@ function decodeBingRedirect(href) {
   } catch { return null; }
 }
 
+function decodeDuckDuckGoRedirect(href) {
+  try {
+    const u = new URL(href);
+
+    if (!/(^|\.)duckduckgo\.com$/i.test(u.hostname)) return null;
+
+    const target = u.searchParams.get("uddg");
+    if (target && /^https?:\/\//i.test(target)) return target;
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeResultUrl(href) {
+  try {
+    const u = new URL(href);
+
+    if (!/^https?:$/.test(u.protocol)) return null;
+
+    u.hash = "";
+
+    // Remove common tracking parameters.
+    for (const key of [...u.searchParams.keys()]) {
+      if (/^(utm_|fbclid|gclid|msclkid|ref_|source$)/i.test(key)) {
+        u.searchParams.delete(key);
+      }
+    }
+
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+function searchResultScore(result, query) {
+  const tokens = [...new Set(tokenize(query))];
+  if (!tokens.length) return 0;
+
+  const title = (result.title || "").toLowerCase();
+  const url = (result.url || "").toLowerCase();
+  const host = new URL(result.url).hostname.toLowerCase();
+
+  let matched = 0;
+
+  for (const token of tokens) {
+    if (title.includes(token) || url.includes(token)) {
+      matched++;
+    }
+  }
+
+  let score = matched / tokens.length;
+
+  // Prefer likely primary and technical documentation sources.
+  if (/\.(gov|edu|int)$/.test(host)) score += 0.25;
+  if (/^(docs|developer|support|learn)\./i.test(host)) score += 0.15;
+  if (/\/docs?\/|documentation|manual|reference|admin-guide/i.test(
+          result.url + " " + result.title
+  )) {
+    score += 0.15;
+  }
+
+  return score;
+}
+
+function rankSearchResults(results, query) {
+  return results
+          .map(r => ({
+            ...r,
+            score: searchResultScore(r, query),
+          }))
+          .sort((a, b) => b.score - a.score);
+}
+
+async function duckDuckGoSerpViaJina(query) {
+  try {
+    const searchUrl =
+            "https://r.jina.ai/https://html.duckduckgo.com/html/?q=" +
+            encodeURIComponent(query);
+
+    const r = await fetchWithTimeout(searchUrl, {
+      headers: { Accept: "text/plain, text/markdown" },
+    });
+
+    if (!r.ok) return [];
+
+    const md = await r.text();
+    const results = [];
+    const seen = new Set();
+
+    const re = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g;
+    let m;
+
+    while ((m = re.exec(md)) !== null) {
+      let title = m[1].trim();
+      let href = m[2];
+
+      const decoded = decodeDuckDuckGoRedirect(href);
+      if (decoded) href = decoded;
+
+      const normalized = normalizeResultUrl(href);
+      if (!normalized) continue;
+
+      const host = new URL(normalized).hostname.toLowerCase();
+
+      // Ignore DuckDuckGo navigation, ads and search infrastructure.
+      if (
+              host === "duckduckgo.com" ||
+              host.endsWith(".duckduckgo.com")
+      ) {
+        continue;
+      }
+
+      if (
+              /duckduckgo\.com\/y\.js|duckduckgo\.com\/ac\//i.test(normalized)
+      ) {
+        continue;
+      }
+
+      title = title.replace(/\s+/g, " ").trim();
+
+      if (!title || title.length < 3) continue;
+      if (seen.has(normalized)) continue;
+
+      seen.add(normalized);
+      results.push({
+        title,
+        url: normalized,
+        source: "duckduckgo",
+      });
+
+      if (results.length >= 12) break;
+    }
+
+    return rankSearchResults(results, query);
+  } catch {
+    return [];
+  }
+}searchResultScore
+
 async function bingSerpViaJina(query) {
   try {
     const url = "https://r.jina.ai/https://www.bing.com/search?q=" + encodeURIComponent(query);
@@ -331,18 +472,7 @@ function trimToSentence(s, max) {
 // Pre-bake a 1–3-sentence draft answer drawn from the highest-quality
 // source available. Small edge LLMs reliably echo/translate a short draft;
 // they fail at synthesizing across labelled sections.
-function buildDraft(ia, wiki, weather) {
-  if (weather) {
-    return weather.place + ": " + weather.desc + ", " +
-      weather.tempC + "°C (feels like " + weather.feelsLikeC + "°C). " +
-      (weather.todayLine ? weather.todayLine.charAt(0).toUpperCase() + weather.todayLine.slice(1) + "." : "");
-  }
-  if (ia.Answer) return trimToSentence(ia.Answer, 400);
-  if (ia.AbstractText) return trimToSentence(ia.AbstractText, 400);
-  if (ia.Definition) return trimToSentence(ia.Definition, 400);
-  if (wiki && wiki.length && wiki[0].extract) return trimToSentence(wiki[0].extract, 400);
-  return "";
-}
+
 
 function formatWeather(w) {
   const lines = [];
@@ -438,66 +568,100 @@ function buildAskHint(rawQuery, query, isWeather, weather, ia, wiki, pages) {
   return null;
 }
 
+
 function format(query, lang, ia, wiki, results, pages, escalations, weather, ask) {
   const lines = [];
+
   lines.push("QUERY: " + query);
   lines.push("RESPONSE_LANGUAGE: " + (lang || "en"));
+
   if (ask) {
     lines.push("");
     lines.push("ASK: " + ask.question);
     lines.push("ASK_REASON: " + ask.reason);
-  } else {
-    const draft = buildDraft(ia, wiki, weather);
-    if (draft) {
-      lines.push("");
-      lines.push("DRAFT_ANSWER: " + draft);
-    }
   }
+
   if (weather) {
     lines.push("");
     lines.push(formatWeather(weather));
   }
-  if (ia.Answer) lines.push("ANSWER: " + ia.Answer);
-  if (ia.AbstractText) {
-    lines.push("ABSTRACT: " + ia.AbstractText);
-    if (ia.AbstractURL) lines.push("ABSTRACT_URL: " + ia.AbstractURL);
+
+  // DuckDuckGo Instant Answer is supplementary.
+  // DuckDuckGo HTML Search supplies the primary web results.
+  if (ia.Answer || ia.AbstractText || ia.Definition) {
+    lines.push("");
+    lines.push("DIRECT_ANSWERS (SUPPLEMENTARY, VERIFY AGAINST PAGES):");
+
+    if (ia.Answer) {
+      lines.push("ANSWER: " + trimToSentence(ia.Answer, 300));
+    }
+
+    if (ia.AbstractText) {
+      lines.push("ABSTRACT: " + trimToSentence(ia.AbstractText, 300));
+      if (ia.AbstractURL) lines.push("ABSTRACT_URL: " + ia.AbstractURL);
+    }
+
+    if (ia.Definition) {
+      lines.push("DEFINITION: " + trimToSentence(ia.Definition, 250));
+      if (ia.DefinitionURL) lines.push("DEFINITION_URL: " + ia.DefinitionURL);
+    }
   }
-  if (ia.Definition) {
-    lines.push("DEFINITION: " + ia.Definition);
-    if (ia.DefinitionURL) lines.push("DEFINITION_URL: " + ia.DefinitionURL);
-  }
+
   if (wiki.length) {
     lines.push("");
     lines.push("WIKIPEDIA:");
+
     for (const w of wiki) {
       lines.push("- " + w.title + " — " + w.url);
-      lines.push("  " + w.extract);
+      lines.push(trimToSentence(w.extract, 500));
     }
   }
+
   if (pages.length) {
     lines.push("");
     lines.push("PAGES:");
+
     pages.forEach((p, i) => {
-      lines.push("[" + (i + 1) + "] " + p.title + " — " + p.url);
-      lines.push(p.content);
+      lines.push("[" + (i + 1) + "] " + p.title);
+      lines.push("URL: " + p.url);
+      lines.push(trimToSentence(p.content, MAX_CHARS_PER_PAGE));
       lines.push("");
     });
   }
-  const nothing = !weather && !ia.Answer && !ia.AbstractText && !ia.Definition && !wiki.length && !pages.length;
+
+  const nothing =
+          !weather &&
+          !ia.Answer &&
+          !ia.AbstractText &&
+          !ia.Definition &&
+          !wiki.length &&
+          !pages.length;
+
   if (nothing) {
     lines.push("");
     lines.push("NO_DIRECT_INFO_FOUND");
+
     if (results.length) {
       lines.push("CANDIDATE_LINKS:");
-      for (const r of results.slice(0, 6)) lines.push("- " + r.title + " — " + r.url);
+
+      for (const r of results.slice(0, 3)) {
+        lines.push("- " + r.title + " — " + r.url);
+      }
     }
   }
-  if (escalations.length) lines.push("\n[escalations: " + escalations.join(", ") + "]");
-  let text = lines.join("\n");
-  if (text.length > MAX_TOTAL_CHARS) {
-    text = text.substring(0, MAX_TOTAL_CHARS) + "\n\n... [TRUNCATED TO SAVE CONTEXT]";
+
+  if (escalations.length) {
+    lines.push("[search: " + escalations.join(", ") + "]");
   }
-  return text;
+
+  let output = lines.join("\n");
+
+  if (output.length > MAX_TOTAL_CHARS) {
+    output = output.substring(0, MAX_TOTAL_CHARS) +
+            "\n[TRUNCATED TO SAVE CONTEXT]";
+  }
+
+  return output;
 }
 
 async function runSearch(rawQuery, lang) {
@@ -507,66 +671,141 @@ async function runSearch(rawQuery, lang) {
   const tasks = [
     instantAnswer(query),
     wikipediaArticles(query, lang),
-    bingSerpViaJina(query),
+    duckDuckGoSerpViaJina(query),
     isWeather ? weatherLookup(query) : Promise.resolve(null),
   ];
-  const [ia, wiki, bing, weather] = await Promise.all(tasks);
 
-  const wikiUrls = new Set(wiki.map(w => w.url));
+  const [ia, wiki, ddg, weather] = await Promise.all(tasks);
+
+  const escalations = [];
+  const wikiUrls = new Set(wiki.map(w => normalizeResultUrl(w.url)));
   const fetched = new Set();
   const pages = [];
 
   async function fetchBatch(candidates) {
     const fresh = [];
+
     for (const r of candidates) {
       if (!r || !r.url) continue;
-      if (fetched.has(r.url) || wikiUrls.has(r.url)) continue;
-      fresh.push(r);
-      fetched.add(r.url);
+
+      const normalized = normalizeResultUrl(r.url);
+      if (!normalized) continue;
+      if (fetched.has(normalized) || wikiUrls.has(normalized)) continue;
+
+      fetched.add(normalized);
+      fresh.push({ ...r, url: normalized });
     }
-    const got = await Promise.all(fresh.map(async r => {
-      const content = await fetchPageViaJina(r.url);
-      return content && content.length >= MIN_PAGE_CHARS
-        ? { title: r.title, url: r.url, content } : null;
-    }));
-    for (const p of got) if (p) pages.push(p);
+
+    const got = await Promise.all(
+            fresh.map(async r => {
+              const content = await fetchPageViaJina(r.url);
+
+              return content && content.length >= MIN_PAGE_CHARS
+                      ? {
+                        title: r.title,
+                        url: r.url,
+                        content,
+                        source: r.source || "unknown",
+                      }
+                      : null;
+            })
+    );
+
+    for (const p of got) {
+      if (p) pages.push(p);
+    }
   }
 
-  const escalations = [];
-  const hasInstant = ia.Answer || ia.AbstractText || ia.Definition;
+  const hasInstant = !!(
+          ia.Answer || ia.AbstractText || ia.Definition
+  );
 
-  // If we got a weather hit, that's the answer — skip the SERP fan-out
-  // entirely. Edge-device LLMs don't need to wade through travel-guide pages
-  // when they already have the live conditions.
   if (weather) {
-    return format(query, lang, ia, wiki, bing, pages, escalations, weather, null);
+    return format(
+            query, lang, ia, wiki, [], pages, escalations, weather, null
+    );
   }
-  // Weather intent but no live data → bail early and ask for a city.
+
   if (isWeather && !weather) {
-    const ask = buildAskHint(rawQuery, query, isWeather, weather, ia, wiki, pages);
-    return format(query, lang, ia, wiki, bing, pages, escalations, null, ask);
+    const ask = buildAskHint(
+            rawQuery, query, isWeather, weather, ia, wiki, pages
+    );
+
+    return format(
+            query, lang, ia, wiki, [], pages, escalations, null, ask
+    );
   }
 
-  await fetchBatch(bing.slice(0, MAX_PAGES));
+  // DuckDuckGo is the primary web search provider.
+  let results = rankSearchResults(ddg, query);
 
-  if (pages.length < MIN_GOOD_PAGES && !hasInstant) {
+  const bestDdgScore = results.length
+          ? Math.max(...results.map(r => r.score || 0))
+          : 0;
+
+  // Use Bing only when DuckDuckGo returned too few or weak results.
+  const needsBing = results.length < 3 || bestDdgScore < 0.35;
+
+  if (needsBing) {
+    escalations.push("bing-fallback");
+
+    const bing = await bingSerpViaJina(query);
+
+    const combined = [...results, ...bing];
+
+    const seen = new Set();
+    results = rankSearchResults(
+            combined.filter(r => {
+              const normalized = normalizeResultUrl(r.url);
+              if (!normalized || seen.has(normalized)) return false;
+
+              seen.add(normalized);
+              return true;
+            }),
+            query
+    );
+  }
+
+  // Fetch the three highest-ranked pages first.
+  await fetchBatch(results.slice(0, MAX_PAGES));
+
+  // If the first batch produced no usable content, try one more result.
+  if (pages.length < MIN_GOOD_PAGES) {
     escalations.push("serp-deep");
-    await fetchBatch(bing.slice(MAX_PAGES, MAX_PAGES + MAX_PAGES_DEEP));
+    await fetchBatch(
+            results.slice(MAX_PAGES, MAX_PAGES + MAX_PAGES_DEEP)
+    );
   }
+
+  // Existing supplementary sources remain available.
   if (pages.length < MIN_GOOD_PAGES && !hasInstant) {
     const rel = relatedTopicsFrom(ia);
+
     if (rel.length) {
       escalations.push("related-topics");
       await fetchBatch(rel.slice(0, MAX_PAGES_DEEP));
     }
   }
+
   if (pages.length < MIN_GOOD_PAGES && wiki.length) {
     escalations.push("wiki-full");
-    await fetchBatch(wiki.map(w => ({ title: w.title, url: w.url })).slice(0, 2));
+
+    await fetchBatch(
+            wiki.map(w => ({
+              title: w.title,
+              url: w.url,
+              source: "wikipedia",
+            }))
+    );
   }
 
-  const ask = buildAskHint(rawQuery, query, isWeather, weather, ia, wiki, pages);
-  return format(query, lang, ia, wiki, bing, pages, escalations, weather, ask);
+  const ask = buildAskHint(
+          rawQuery, query, isWeather, weather, ia, wiki, pages
+  );
+
+  return format(
+          query, lang, ia, wiki, results, pages, escalations, weather, ask
+  );
 }
 
 window["ai_edge_gallery_get_result"] = async (data) => {
